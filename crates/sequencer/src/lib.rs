@@ -153,6 +153,7 @@ where
             payload_attributes,
             transactions: (!l1_messages.is_empty()).then_some(l1_messages),
             no_tx_pool: false,
+            skip_empty_block_preinsertion: !self.config.allow_empty_blocks,
             block_data_hint: BlockDataHint {
                 difficulty: Some(DEFAULT_BLOCK_DIFFICULTY),
                 ..Default::default()

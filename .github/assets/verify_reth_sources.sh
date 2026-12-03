@@ -5,7 +5,7 @@ script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 
 # Canonical reviewed sources; every guarded package family must resolve to
 # these exact strings (see verify_reth_sources.jq for the enforced rules).
-components_source="git+https://github.com/DogeOS69/dogeos-reth.git?tag=tsuki-v0.14.2#9b5a2eb4ad448ac758fda4b094ff2879c7139a97"
+components_source="git+https://github.com/DogeOS69/dogeos-reth.git?tag=tsuki-v0.14.3#304bef877139b24ce9713c84c67949913e090be0"
 reth_source="git+https://github.com/DogeOS69/reth.git?tag=tsuki-v0.14#005acc083ccad7c6d76b28e2da8cbe7593cc3a14"
 revm_source="git+https://github.com/DogeOS69/dogeos-revm.git?tag=tsuki-v0.13#516ff663b2fb2503dba8ef6b0d667f16334ac05a"
 official_reth_source="git+https://github.com/paradigmxyz/reth?rev=b25f32a977b489f9b84254c7811a2a5a25a81369#b25f32a977b489f9b84254c7811a2a5a25a81369"

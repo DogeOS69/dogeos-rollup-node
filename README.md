@@ -65,7 +65,7 @@ Ensure you have [Rust](https://www.rust-lang.org/tools/install) installed.
 
 The direct Reth dependencies use the DogeOS `reth` tag `tsuki-v0.14`
 (`005acc083ccad7c6d76b28e2da8cbe7593cc3a14`). The `dogeos-reth` component
-tag is `tsuki-v0.14.2` (`9b5a2eb4ad448ac758fda4b094ff2879c7139a97`);
+tag is `tsuki-v0.14.3` (`304bef877139b24ce9713c84c67949913e090be0`);
 `Cargo.lock` records the resolved graph.
 DogeOS REVM remains on `tsuki-v0.13`
 (`516ff663b2fb2503dba8ef6b0d667f16334ac05a`). Verify the locked sources with

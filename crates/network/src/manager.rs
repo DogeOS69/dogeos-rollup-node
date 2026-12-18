@@ -187,14 +187,9 @@ impl<
 
     /// Checks if a peer has already seen a specific block.
     fn peer_has_seen_block(&self, peer_id: &PeerId, block_hash: &B256) -> bool {
-        self.peer_state.get(peer_id).is_some_and(|state| state.contains(block_hash))
-    }
-
-    fn mark_block_seen(&mut self, peer_id: PeerId, block_hash: B256) {
-        self.peer_state
-            .entry(peer_id)
-            .or_insert_with(|| LruCache::new(LRU_CACHE_SIZE))
-            .insert(block_hash);
+        // Outbound gossip can run before the next admission clears an old generation.
+        self.peer_state.get(peer_id).is_some_and(|state| state.contains(block_hash)) &&
+            self.inbound_signer.as_ref().is_none_or(|rx| !rx.borrow().has_changed())
     }
 
     /// Main execution loop for the [`ScrollNetworkManager`].
@@ -317,11 +312,17 @@ impl<
         signature: Signature,
     ) -> Option<ScrollNetworkManagerEvent> {
         let hash = block.hash_slow();
-        if self.peer_has_seen_block(&peer_id, &hash) ||
+        // Keep the watch read guard through both cache writes. A rotation cannot split
+        // signature recovery from admission, even while the transaction trie is computed.
+        let signer = self.inbound_signer.as_mut().map(watch::Receiver::borrow_and_update);
+        if signer.as_ref().is_some_and(|current| current.has_changed()) {
+            self.peer_state.clear();
+            self.blocks_seen = LruCache::new(LRU_CACHE_SIZE);
+        }
+
+        if self.peer_state.get(&peer_id).is_some_and(|state| state.contains(&hash)) ||
             !valid_shape(&block) ||
-            self.inbound_signer
-                .as_ref()
-                .is_some_and(|signer| !signed_by(&block, &signature, *signer.borrow())) ||
+            signer.as_deref().is_some_and(|expected| !signed_by(&block, &signature, *expected)) ||
             block.body.calculate_tx_root() != block.header.transactions_root
         {
             trace!(target: "scroll::network::manager", ?peer_id, ?hash, "Invalid or duplicate block");
@@ -330,7 +331,10 @@ impl<
             return None;
         }
 
-        self.mark_block_seen(peer_id, hash);
+        self.peer_state
+            .entry(peer_id)
+            .or_insert_with(|| LruCache::new(LRU_CACHE_SIZE))
+            .insert(hash);
         if self.blocks_seen.contains(&(hash, signature)) {
             return None;
         }
@@ -529,6 +533,54 @@ mod tests {
         block.header.base_fee_per_gas = Some(1);
         let signature = signer.sign_hash_sync(&sig_encode_hash(&block.header)).unwrap();
         NewBlockWithPeer { peer_id: PeerId::repeat_byte(1), block, signature }
+    }
+
+    async fn check_signer_rotation(wire: Wire) {
+        let a = PrivateKeySigner::from_bytes(&B256::repeat_byte(1)).unwrap();
+        let b = PrivateKeySigner::from_bytes(&B256::repeat_byte(2)).unwrap();
+        let mut manager = manager(a.address()).await;
+        let (tx, rx) = watch::channel(a.address());
+        manager.inbound_signer = Some(rx);
+
+        let first = signed_block(&a);
+        let retry = signed_block(&b);
+        assert_eq!(first.peer_id, retry.peer_id);
+        assert_eq!(first.block, retry.block);
+        let hash = first.block.hash_slow();
+        assert!(wire.receive(&mut manager, first.clone()).is_some());
+
+        tx.send_replace(b.address());
+        let Some(ScrollNetworkManagerEvent::NewBlock(received)) =
+            wire.receive(&mut manager, retry.clone())
+        else {
+            panic!("same-peer retry signed by the new signer was suppressed");
+        };
+        assert_eq!(received, retry);
+        assert!(!manager.blocks_seen.contains(&(hash, first.signature)));
+        assert!(manager.blocks_seen.contains(&(hash, retry.signature)));
+        assert!(wire.receive(&mut manager, retry).is_none());
+
+        let mut stale = first.clone();
+        stale.block.header.number += 1;
+        stale.signature = a.sign_hash_sync(&sig_encode_hash(&stale.block.header)).unwrap();
+        let fresh_hash = stale.block.hash_slow();
+        let key = (fresh_hash, stale.signature);
+        assert!(wire.receive(&mut manager, stale).is_none());
+        assert!(!manager.blocks_seen.contains(&key));
+        assert!(!manager.peer_has_seen_block(&first.peer_id, &fresh_hash));
+
+        tx.send_replace(a.address());
+        assert!(wire.receive(&mut manager, first).is_some());
+    }
+
+    #[tokio::test]
+    async fn scroll_accepts_same_peer_retry_after_signer_rotation() {
+        check_signer_rotation(Wire::Scroll).await;
+    }
+
+    #[tokio::test]
+    async fn eth_accepts_same_peer_retry_after_signer_rotation() {
+        check_signer_rotation(Wire::Eth).await;
     }
 
     async fn check_retry(wire: Wire, corrupt: impl FnOnce(&mut NewBlockWithPeer)) {

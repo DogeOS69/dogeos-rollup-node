@@ -6,9 +6,12 @@ use reth_primitives_traits::GotExpected;
 use rollup_node_primitives::{sig_encode_hash, ConsensusUpdate};
 use scroll_network::ConsensusError;
 use std::fmt::Debug;
+use tokio::sync::watch;
 
 /// A trait for consensus implementations.
 pub trait Consensus: Send + Sync + Debug {
+    /// Subscribe to the signer used for inbound blocks, or None for no-op consensus.
+    fn signer_updates(&self) -> Option<watch::Receiver<Address>>;
     /// Updates the current config for the consensus.
     fn update_config(&mut self, update: &ConsensusUpdate);
     /// Validates a new block with the given signature.
@@ -27,6 +30,10 @@ pub trait Consensus: Send + Sync + Debug {
 pub struct NoopConsensus;
 
 impl Consensus for NoopConsensus {
+    fn signer_updates(&self) -> Option<watch::Receiver<Address>> {
+        None
+    }
+
     fn update_config(&mut self, _: &ConsensusUpdate) {}
 
     fn validate_new_block(
@@ -53,7 +60,7 @@ pub(crate) struct SystemContractConsensusMetrics {
 /// The system contract consensus.
 #[derive(Debug)]
 pub struct SystemContractConsensus {
-    authorized_signer: Address,
+    authorized_signer: watch::Sender<Address>,
 
     /// The metrics for the [`SystemContractConsensus`].
     metrics: SystemContractConsensusMetrics,
@@ -67,19 +74,34 @@ impl SystemContractConsensus {
             target: "scroll::consensus",
             "Initialized system contract consensus with authorized signer: {authorized_signer}"
         );
-        Self { authorized_signer, metrics: SystemContractConsensusMetrics::default() }
+        Self {
+            authorized_signer: watch::Sender::new(authorized_signer),
+            metrics: SystemContractConsensusMetrics::default(),
+        }
     }
 }
 
 impl Consensus for SystemContractConsensus {
+    fn signer_updates(&self) -> Option<watch::Receiver<Address>> {
+        Some(self.authorized_signer.subscribe())
+    }
+
     fn update_config(&mut self, update: &ConsensusUpdate) {
         match update {
             ConsensusUpdate::AuthorizedSigner(signer) => {
-                tracing::info!(
-                    target: "scroll::consensus",
-                    "Authorized signer updated to: {signer}"
-                );
-                self.authorized_signer = *signer
+                // A new watch version invalidates the network's duplicate caches.
+                if self.authorized_signer.send_if_modified(|current| {
+                    if current == signer {
+                        return false;
+                    }
+                    *current = *signer;
+                    true
+                }) {
+                    tracing::info!(
+                        target: "scroll::consensus",
+                        "Authorized signer updated to: {signer}"
+                    );
+                }
             }
         };
     }
@@ -92,18 +114,16 @@ impl Consensus for SystemContractConsensus {
         let hash = sig_encode_hash(&block.header);
         let signer = reth_primitives_traits::crypto::secp256k1::recover_signer(signature, hash)?;
 
-        if self.authorized_signer != signer {
+        let expected = *self.authorized_signer.borrow();
+        if expected != signer {
             self.metrics.validate_new_block_failed.increment(1);
-            return Err(ConsensusError::IncorrectSigner(GotExpected {
-                got: signer,
-                expected: self.authorized_signer,
-            }))
+            return Err(ConsensusError::IncorrectSigner(GotExpected { got: signer, expected }))
         }
         Ok(())
     }
 
     fn should_sequence_block(&self, sequencer: &Address) -> bool {
-        sequencer == &self.authorized_signer
+        *sequencer == *self.authorized_signer.borrow()
     }
 }
 
@@ -118,7 +138,7 @@ mod tests {
 
     #[test]
     fn test_should_validate_block() {
-        let consensus =
+        let mut consensus =
             SystemContractConsensus::new(address!("d83c4892bb5aa241b63d8c4c134920111e142a20"));
         let signature = Signature::from_raw(&bytes!("6d2b8ef87f0956ea4dd10fb0725fa7196ad80c6d567a161f6b4367f95b5de6ec279142b540d3b248f08ed337bb962fa3fd83d21de622f7d6c8207272558fd15a00")).unwrap();
 
@@ -168,6 +188,20 @@ mod tests {
                 withdrawals: None,
             },
         };
-        consensus.validate_new_block(&block, &signature).unwrap()
+        consensus.validate_new_block(&block, &signature).unwrap();
+
+        let inbound = consensus.signer_updates().unwrap();
+        let original = *inbound.borrow();
+        assert!(consensus.should_sequence_block(&original));
+        consensus.update_config(&ConsensusUpdate::AuthorizedSigner(original));
+        assert!(!inbound.has_changed().unwrap());
+        consensus.update_config(&ConsensusUpdate::AuthorizedSigner(Address::ZERO));
+        assert_eq!(*inbound.borrow(), Address::ZERO);
+        assert!(!consensus.should_sequence_block(&original));
+        assert!(consensus.validate_new_block(&block, &signature).is_err());
+        consensus.update_config(&ConsensusUpdate::AuthorizedSigner(original));
+        assert_eq!(*inbound.borrow(), original);
+        consensus.validate_new_block(&block, &signature).unwrap();
+        assert!(NoopConsensus.signer_updates().is_none());
     }
 }

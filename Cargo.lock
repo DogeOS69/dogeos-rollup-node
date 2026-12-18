@@ -12017,12 +12017,17 @@ dependencies = [
 name = "scroll-network"
 version = "0.3.0-beta.1"
 dependencies = [
+ "alloy-consensus",
  "alloy-primitives",
+ "alloy-signer",
+ "alloy-signer-local",
  "dogeos-chainspec",
  "dogeos-hardforks",
  "dogeos-protocol-types",
  "dogeos-reth-primitives",
  "futures",
+ "metrics",
+ "metrics-derive",
  "parking_lot 0.12.5",
  "reth-chainspec",
  "reth-eth-wire-types",
@@ -12032,6 +12037,7 @@ dependencies = [
  "reth-network-types",
  "reth-primitives-traits",
  "reth-storage-api",
+ "reth-tasks",
  "reth-tokio-util",
  "rollup-node-primitives",
  "scroll-wire",

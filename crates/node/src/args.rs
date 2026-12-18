@@ -425,26 +425,6 @@ impl ScrollRollupNodeConfig {
 
         let chain_spec = Arc::new(chain_spec.clone());
 
-        // Instantiate the network manager
-        let eth_wire_listener =
-            self.network_args.enable_eth_scroll_wire_bridge.then_some(eth_wire_events);
-
-        // TODO: remove this once we deprecate l2geth.
-        let authorized_signer = self.network_args.effective_signer(chain_spec.chain().named());
-
-        let (scroll_network_manager, scroll_network_handle) = ScrollNetworkManager::from_parts(
-            chain_spec.clone(),
-            ctx.network.clone(),
-            events,
-            eth_wire_listener,
-            td_constant(chain_spec.chain().named()),
-            authorized_signer,
-        );
-        ctx.task_executor.spawn_task(scroll_network_manager.run());
-
-        tracing::info!(target: "scroll::node::args", fcs = ?fcs, payload_building_duration = ?self.sequencer_args.payload_building_duration, "Starting engine driver");
-        let engine = Engine::new(Arc::new(engine_api), fcs);
-
         // Create the consensus.
         let authorized_signer = if let Some(provider) = l1_provider.as_ref() {
             Some(
@@ -456,6 +436,27 @@ impl ScrollRollupNodeConfig {
             None
         };
         let consensus = self.consensus_args.consensus(authorized_signer)?;
+
+        // Instantiate the network manager
+        let eth_wire_listener =
+            self.network_args.enable_eth_scroll_wire_bridge.then_some(eth_wire_events);
+
+        // TODO: remove this once we deprecate l2geth.
+        let eth_wire_signer = self.network_args.effective_signer(chain_spec.chain().named());
+
+        let (scroll_network_manager, scroll_network_handle) = ScrollNetworkManager::from_parts(
+            chain_spec.clone(),
+            ctx.network.clone(),
+            events,
+            eth_wire_listener,
+            td_constant(chain_spec.chain().named()),
+            eth_wire_signer,
+            consensus.signer_updates(),
+        );
+        ctx.task_executor.spawn_task(scroll_network_manager.run());
+
+        tracing::info!(target: "scroll::node::args", fcs = ?fcs, payload_building_duration = ?self.sequencer_args.payload_building_duration, "Starting engine driver");
+        let engine = Engine::new(Arc::new(engine_api), fcs);
 
         let is_anvil_provider = self.blob_provider_args.anvil_url.is_some();
 

@@ -6,6 +6,7 @@ use super::{
 };
 use crate::DogeosNetworkPrimitives;
 use alloy_primitives::{Address, Signature, B256, U128};
+use dogeos_reth_primitives::DogeosBlock;
 use futures::StreamExt;
 use reth_chainspec::EthChainSpec;
 use reth_eth_wire_types::NewBlock as EthWireNewBlock;
@@ -14,6 +15,7 @@ use reth_network::{
     NetworkManager as RethNetworkManager,
 };
 use reth_network_api::{FullNetwork, PeerId};
+use reth_primitives_traits::{crypto::secp256k1::recover_signer, BlockBody};
 use reth_storage_api::BlockNumReader as BlockNumReaderT;
 use reth_tokio_util::EventSender;
 use rollup_node_primitives::{sig_encode_hash, BlockInfo};
@@ -22,7 +24,10 @@ use scroll_wire::{
     LRU_CACHE_SIZE,
 };
 use std::{collections::HashMap, sync::Arc};
-use tokio::sync::mpsc::{self, Receiver, UnboundedReceiver};
+use tokio::sync::{
+    mpsc::{self, Receiver, UnboundedReceiver},
+    watch,
+};
 use tokio_stream::wrappers::{ReceiverStream, UnboundedReceiverStream};
 use tracing::trace;
 
@@ -58,7 +63,9 @@ pub struct ScrollNetworkManager<N, CS> {
     peer_state: HashMap<PeerId, LruCache<B256>>,
     /// The constant value that must be added to the block number to get the total difficulty.
     td_constant: U128,
-    /// The authorized signer for the network.
+    /// Live consensus signer for inbound blocks. No-op consensus skips recovery.
+    inbound_signer: Option<watch::Receiver<Address>>,
+    /// Legacy outbound eth-wire filter.
     authorized_signer: Option<Address>,
     /// Whether to gossip blocks to peers.
     #[cfg(feature = "test-utils")]
@@ -71,7 +78,7 @@ impl<CS: EthChainSpec + Send + Sync + 'static>
     ScrollNetworkManager<RethNetworkHandle<DogeosNetworkPrimitives>, CS>
 {
     /// Creates a new [`ScrollNetworkManager`] instance from the provided configuration and block
-    /// import.
+    /// import. A fixed authorized signer applies to inbound blocks and outbound eth-wire gossip.
     pub async fn new<C: BlockNumReaderT + 'static>(
         chain_spec: Arc<CS>,
         mut network_config: RethNetworkConfig<C, DogeosNetworkPrimitives>,
@@ -116,6 +123,7 @@ impl<CS: EthChainSpec + Send + Sync + 'static>
                 peer_state,
                 eth_wire_listener: eth_wire_listener.map(Into::into),
                 td_constant,
+                inbound_signer: authorized_signer.map(|address| watch::channel(address).1),
                 authorized_signer,
                 event_sender,
                 #[cfg(feature = "test-utils")]
@@ -134,7 +142,8 @@ impl<
     /// Creates a new [`ScrollNetworkManager`] instance from the provided parts.
     ///
     /// This is used when the scroll-wire [`ScrollWireProtocolHandler`] and the inner network
-    /// manager [`RethNetworkManager`] are instantiated externally.
+    /// manager [`RethNetworkManager`] are instantiated externally. The inbound consensus signer
+    /// can rotate independently of the legacy outbound eth-wire filter.
     pub fn from_parts(
         chain_spec: Arc<CS>,
         inner_network_handle: N,
@@ -142,6 +151,7 @@ impl<
         eth_wire_listener: Option<Receiver<EthWireBlockWithPeer>>,
         td_constant: U128,
         authorized_signer: Option<Address>,
+        inbound_signer: Option<watch::Receiver<Address>>,
     ) -> (Self, ScrollNetworkHandle<N>) {
         // Create the channel for sending messages to the network manager from the network handle.
         let (to_manager_tx, from_handle_rx) = mpsc::unbounded_channel();
@@ -165,6 +175,7 @@ impl<
                 peer_state,
                 eth_wire_listener: eth_wire_listener.map(Into::into),
                 td_constant,
+                inbound_signer,
                 authorized_signer,
                 event_sender,
                 #[cfg(feature = "test-utils")]
@@ -179,14 +190,11 @@ impl<
         self.peer_state.get(peer_id).is_some_and(|state| state.contains(block_hash))
     }
 
-    /// Marks a block as seen by a peer, returning `true` if this is a duplicate.
-    fn mark_block_seen(&mut self, peer_id: PeerId, block_hash: B256) -> bool {
-        let state = self.peer_state.entry(peer_id).or_insert_with(|| LruCache::new(LRU_CACHE_SIZE));
-        if state.contains(&block_hash) {
-            return true;
-        }
-        state.insert(block_hash);
-        false
+    fn mark_block_seen(&mut self, peer_id: PeerId, block_hash: B256) {
+        self.peer_state
+            .entry(peer_id)
+            .or_insert_with(|| LruCache::new(LRU_CACHE_SIZE))
+            .insert(block_hash);
     }
 
     /// Main execution loop for the [`ScrollNetworkManager`].
@@ -297,17 +305,37 @@ impl<
             return true;
         };
 
-        let sig_hash = sig_encode_hash(&block.block.header);
-        let Ok(signature) = Signature::from_raw(&block.signature) else {
-            return false;
-        };
-        let Ok(recovered_signer) =
-            reth_primitives_traits::crypto::secp256k1::recover_signer(&signature, sig_hash)
-        else {
-            return false;
-        };
+        Signature::from_raw(&block.signature)
+            .is_ok_and(|signature| signed_by(&block.block, &signature, authorized_signer))
+    }
 
-        authorized_signer == recovered_signer
+    /// A signature authenticates the header. Check its body before recording either cache entry.
+    fn admit_block(
+        &mut self,
+        peer_id: PeerId,
+        block: DogeosBlock,
+        signature: Signature,
+    ) -> Option<ScrollNetworkManagerEvent> {
+        let hash = block.hash_slow();
+        if self.peer_has_seen_block(&peer_id, &hash) ||
+            !valid_shape(&block) ||
+            self.inbound_signer
+                .as_ref()
+                .is_some_and(|signer| !signed_by(&block, &signature, *signer.borrow())) ||
+            block.body.calculate_tx_root() != block.header.transactions_root
+        {
+            trace!(target: "scroll::network::manager", ?peer_id, ?hash, "Invalid or duplicate block");
+            self.inner_network_handle
+                .reputation_change(peer_id, reth_network_api::ReputationChangeKind::BadBlock);
+            return None;
+        }
+
+        self.mark_block_seen(peer_id, hash);
+        if self.blocks_seen.contains(&(hash, signature)) {
+            return None;
+        }
+        self.blocks_seen.insert((hash, signature));
+        Some(ScrollNetworkManagerEvent::NewBlock(NewBlockWithPeer { peer_id, block, signature }))
     }
 
     /// Handler for received events from the [`ScrollWireManager`].
@@ -317,32 +345,7 @@ impl<
     ) -> Option<ScrollNetworkManagerEvent> {
         match event {
             ScrollWireEvent::NewBlock { peer_id, block, signature } => {
-                let block_hash = block.hash_slow();
-                trace!(target: "scroll::network::manager", peer_id = ?peer_id, block = ?block_hash, signature = ?signature, "Received new block");
-
-                // Check if we have already received this block via scroll-wire from this peer, if
-                // so penalize it.
-                if self.mark_block_seen(peer_id, block_hash) {
-                    tracing::warn!(target: "scroll::network::manager", peer_id = ?peer_id, block = ?block_hash, "Peer sent duplicate block via scroll-wire, penalizing");
-                    self.inner_network_handle.reputation_change(
-                        peer_id,
-                        reth_network_api::ReputationChangeKind::BadBlock,
-                    );
-                    return None;
-                }
-
-                if self.blocks_seen.contains(&(block_hash, signature)) {
-                    None
-                } else {
-                    // Update the state of the block cache i.e. we have seen this block.
-                    self.blocks_seen.insert((block_hash, signature));
-
-                    Some(ScrollNetworkManagerEvent::NewBlock(NewBlockWithPeer {
-                        peer_id,
-                        block,
-                        signature,
-                    }))
-                }
+                self.admit_block(peer_id, block, signature)
             }
             // Only `NewBlock` events are expected from the scroll-wire protocol.
             _ => {
@@ -415,39 +418,13 @@ impl<
         let extra_data = block.extra_data.clone();
         block.header.extra_data = Default::default();
 
-        // If we can extract a signature from the extra data we validate consensus and then attempt
-        // import via the EngineAPI in the `handle_new_block` method. The signature is extracted
-        // from the last `ECDSA_SIGNATURE_LEN` bytes of the extra data field as specified by
-        // the protocol.
+        // The legacy bridge carries the signature in the last 65 bytes of extra data.
         if let Some(signature) = extra_data
             .len()
             .checked_sub(ECDSA_SIGNATURE_LEN)
             .and_then(|i| Signature::from_raw(&extra_data[i..]).ok())
         {
-            let block_hash = block.hash_slow();
-
-            // Check if we have already received this block from this peer via eth-wire, if so,
-            // penalize the peer.
-            if self.mark_block_seen(peer_id, block_hash) {
-                tracing::warn!(target: "scroll::bridge::import", peer_id = ?peer_id, block = ?block_hash, "Peer sent duplicate block via eth-wire, penalizing");
-                self.inner_network_handle
-                    .reputation_change(peer_id, reth_network_api::ReputationChangeKind::BadBlock);
-                return None;
-            }
-
-            if self.blocks_seen.contains(&(block_hash, signature)) {
-                None
-            } else {
-                trace!(target: "scroll::bridge::import", peer_id = %peer_id, block_hash = %block_hash, signature = %signature.to_string(), extra_data = %extra_data.to_string(), "Received new block from eth-wire protocol");
-
-                // Update the state of the block cache i.e. we have seen this block.
-                self.blocks_seen.insert((block_hash, signature));
-                Some(ScrollNetworkManagerEvent::NewBlock(NewBlockWithPeer {
-                    peer_id,
-                    block,
-                    signature,
-                }))
-            }
+            self.admit_block(peer_id, block, signature)
         } else {
             tracing::warn!(target: "scroll::bridge::import", peer_id = %peer_id, "Failed to extract signature from block extra data, penalizing peer");
             self.inner_network_handle
@@ -457,7 +434,168 @@ impl<
     }
 }
 
+fn signed_by(block: &DogeosBlock, signature: &Signature, expected: Address) -> bool {
+    recover_signer(signature, sig_encode_hash(&block.header)).is_ok_and(|signer| signer == expected)
+}
+
+/// Mirror DogeosConsensus::validate_header_shape until the next reth repin.
+/// The signing digest omits extra data and every optional field after base fee.
+fn valid_shape(block: &DogeosBlock) -> bool {
+    let header = &block.header;
+    header.ommers_hash == alloy_consensus::EMPTY_OMMER_ROOT_HASH &&
+        header.mix_hash.is_zero() &&
+        header.beneficiary.is_zero() &&
+        header.nonce.is_zero() &&
+        header.difficulty == alloy_primitives::U256::ONE &&
+        header.extra_data.is_empty() &&
+        header.base_fee_per_gas.is_some_and(|fee| fee <= dogeos_protocol_types::MAX_L2_BASE_FEE) &&
+        header.withdrawals_root.is_none() &&
+        header.blob_gas_used.is_none() &&
+        header.excess_blob_gas.is_none() &&
+        header.parent_beacon_block_root.is_none() &&
+        header.requests_hash.is_none() &&
+        block.body.ommers.is_empty() &&
+        block.body.withdrawals.is_none()
+}
+
 /// Compute totally difficulty for a given block number.
 fn compute_td(td_constant: U128, block_number: u64) -> U128 {
     td_constant.saturating_add(U128::from(block_number))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_consensus::{SignableTransaction, TxLegacy};
+    use alloy_primitives::U256;
+    use alloy_signer::SignerSync;
+    use alloy_signer_local::PrivateKeySigner;
+    use dogeos_chainspec::{DogeosChainSpec, DOGEOS_DEV};
+    use reth_network::NetworkConfigBuilder;
+
+    type Manager =
+        ScrollNetworkManager<RethNetworkHandle<DogeosNetworkPrimitives>, DogeosChainSpec>;
+
+    async fn manager(signer: Address) -> Manager {
+        let config = NetworkConfigBuilder::<DogeosNetworkPrimitives>::with_rng_secret_key(
+            reth_tasks::Runtime::test(),
+        )
+        .disable_discovery()
+        .with_unused_listener_port()
+        .with_pow()
+        .build_with_noop_provider(DOGEOS_DEV.clone());
+        Manager::new(
+            DOGEOS_DEV.clone(),
+            config,
+            ScrollWireConfig::new(true),
+            None,
+            U128::ZERO,
+            Some(signer),
+        )
+        .await
+        .0
+    }
+
+    #[derive(Clone, Copy)]
+    enum Wire {
+        Scroll,
+        Eth,
+    }
+
+    impl Wire {
+        fn receive(
+            self,
+            manager: &mut Manager,
+            announcement: NewBlockWithPeer,
+        ) -> Option<ScrollNetworkManagerEvent> {
+            let NewBlockWithPeer { peer_id, mut block, signature } = announcement;
+            match self {
+                Self::Scroll => manager.on_scroll_wire_event(ScrollWireEvent::NewBlock {
+                    peer_id,
+                    block,
+                    signature,
+                }),
+                Self::Eth => {
+                    block.header.extra_data = signature.as_bytes().into();
+                    manager.handle_eth_wire_block(EthWireBlockWithPeer { peer_id, block })
+                }
+            }
+        }
+    }
+
+    fn signed_block(signer: &PrivateKeySigner) -> NewBlockWithPeer {
+        let mut block = DogeosBlock::default();
+        block.header.difficulty = U256::ONE;
+        block.header.base_fee_per_gas = Some(1);
+        let signature = signer.sign_hash_sync(&sig_encode_hash(&block.header)).unwrap();
+        NewBlockWithPeer { peer_id: PeerId::repeat_byte(1), block, signature }
+    }
+
+    async fn check_retry(wire: Wire, corrupt: impl FnOnce(&mut NewBlockWithPeer)) {
+        let signer = PrivateKeySigner::random();
+        let mut manager = manager(signer.address()).await;
+        let valid = signed_block(&signer);
+        let mut invalid = valid.clone();
+        corrupt(&mut invalid);
+        let hash = invalid.block.hash_slow();
+        let key = (hash, invalid.signature);
+        assert!(wire.receive(&mut manager, invalid).is_none());
+        assert!(!manager.blocks_seen.contains(&key));
+        assert!(!manager.peer_has_seen_block(&valid.peer_id, &hash));
+
+        let Some(ScrollNetworkManagerEvent::NewBlock(received)) =
+            wire.receive(&mut manager, valid.clone())
+        else {
+            panic!("matching announcement was suppressed");
+        };
+        assert_eq!(received, valid);
+        assert!(manager.blocks_seen.contains(&(valid.block.hash_slow(), valid.signature)));
+        assert!(wire.receive(&mut manager, valid).is_none());
+    }
+
+    fn change_transactions(msg: &mut NewBlockWithPeer) {
+        msg.block.body.transactions.push(TxLegacy::default().into_signed(msg.signature).into());
+    }
+
+    #[tokio::test]
+    async fn scroll_retries_mismatched_transactions() {
+        check_retry(Wire::Scroll, change_transactions).await;
+    }
+
+    #[tokio::test]
+    async fn eth_retries_mismatched_transactions() {
+        check_retry(Wire::Eth, change_transactions).await;
+    }
+
+    #[tokio::test]
+    async fn rejects_wrong_signer() {
+        for wire in [Wire::Scroll, Wire::Eth] {
+            check_retry(wire, |msg| {
+                msg.signature = signed_block(&PrivateKeySigner::random()).signature
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_unsigned_extra_data() {
+        check_retry(Wire::Scroll, |msg| msg.block.header.extra_data = vec![1].into()).await;
+    }
+
+    #[tokio::test]
+    async fn rejects_unsigned_optional_fields() {
+        for wire in [Wire::Scroll, Wire::Eth] {
+            check_retry(wire, |msg| msg.block.header.blob_gas_used = Some(0)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_ommers() {
+        check_retry(Wire::Scroll, |msg| msg.block.body.ommers.push(Default::default())).await;
+    }
+
+    #[tokio::test]
+    async fn rejects_withdrawals() {
+        check_retry(Wire::Eth, |msg| msg.block.body.withdrawals = Some(Default::default())).await;
+    }
 }

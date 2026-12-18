@@ -220,11 +220,23 @@ async fn can_penalize_peer_for_invalid_signature() -> eyre::Result<()> {
     // Check initial reputation
     fixture.check_reputation_on(1).of_node(0).await?.equals(0).await?;
 
-    // Create a new block manually (we'll reuse the valid block structure but with wrong signature)
-    let mut block1 = block0.clone();
-    block1.header.number += 1;
-    block1.header.parent_hash = block0.hash_slow();
-    block1.header.timestamp += 1;
+    // Hold back the genuine announcement so we can relay the same block twice.
+    fixture.sequencer().rollup_manager_handle.set_gossip(false).await?;
+    let mut block1 = fixture.build_block().expect_tx_count(0).build_and_await_block().await?;
+    // SignedBlock follows the queued announcement, so enabling gossip cannot race signing.
+    let signatures = fixture
+        .expect_event_on(0)
+        .extract(|event| match event {
+            ChainOrchestratorEvent::SignedBlock { block, signature }
+                if block.hash_slow() == block1.hash_slow() =>
+            {
+                Some(*signature)
+            }
+            _ => None,
+        })
+        .await?;
+    let signature = signatures[0];
+    fixture.sequencer().rollup_manager_handle.set_gossip(true).await?;
 
     // Sign the block with the unauthorized signer
     let block_hash = sig_encode_hash(&block1);
@@ -233,25 +245,10 @@ async fn can_penalize_peer_for_invalid_signature() -> eyre::Result<()> {
     // Send the block with invalid signature from node0 to node1
     fixture.network_on(0).announce_block(block1.clone(), unauthorized_signature).await?;
 
-    // Node1 should receive and process the invalid block
-    fixture
-        .expect_event_on(1)
-        .timeout(Duration::from_secs(5))
-        .extract(|e| {
-            if let ChainOrchestratorEvent::NewBlockReceived(block_with_peer) = e {
-                if block1.hash_slow() == block_with_peer.block.hash_slow() {
-                    // Verify the signature is from the unauthorized signer
-                    let hash = sig_encode_hash(&block_with_peer.block);
-                    if let Result::Ok(recovered) =
-                        block_with_peer.signature.recover_address_from_prehash(&hash)
-                    {
-                        return Some(recovered == unauthorized_signer.address());
-                    }
-                }
-            }
-            None
-        })
-        .await?;
+    assert_eq!(
+        unauthorized_signature.recover_address_from_prehash(&block_hash)?,
+        unauthorized_signer.address()
+    );
 
     // Wait for reputation to decrease
     fixture
@@ -262,6 +259,20 @@ async fn can_penalize_peer_for_invalid_signature() -> eyre::Result<()> {
         .with_poll_interval(Duration::from_millis(100))
         .eventually_less_than(0)
         .await?;
+
+    // The first announcement to reach the orchestrator must be the authorized retry.
+    fixture.network_on(0).announce_block(block1.clone(), signature).await?;
+    let received = fixture
+        .expect_event_on(1)
+        .timeout(Duration::from_secs(5))
+        .extract(|event| match event {
+            ChainOrchestratorEvent::NewBlockReceived(msg) => Some(msg.clone()),
+            _ => None,
+        })
+        .await?;
+    assert_eq!(received[0].block, block1);
+    assert_eq!(received[0].signature, signature);
+    fixture.expect_event_on(1).chain_extended(block1.header.number).await?;
 
     // === Phase 3: Send valid block with invalid signature ===
 

@@ -8,6 +8,7 @@ exclude.workspace = true
 
 [dependencies]
 # alloy
+alloy-consensus.workspace = true
 alloy-primitives = { workspace = true, features = ["map-foldhash"] }
 
 # reth
@@ -39,6 +40,7 @@ tracing.workspace = true
 
 [features]
 serde = [
+    "alloy-consensus/serde",
     "alloy-primitives/serde",
     "parking_lot/serde",
     "reth-eth-wire-types/serde",
@@ -54,8 +56,14 @@ serde = [
     "dogeos-protocol-types/serde",
 ]
 test-utils = [
+    "reth-tasks/test-utils",
     "reth-chainspec/test-utils",
     "reth-network/test-utils",
     "reth-network-types/test-utils",
     "reth-primitives-traits/test-utils",
 ]
+
+[dev-dependencies]
+alloy-signer.workspace = true
+alloy-signer-local.workspace = true
+reth-tasks.workspace = true

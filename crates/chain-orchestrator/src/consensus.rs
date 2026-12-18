@@ -89,11 +89,19 @@ impl Consensus for SystemContractConsensus {
     fn update_config(&mut self, update: &ConsensusUpdate) {
         match update {
             ConsensusUpdate::AuthorizedSigner(signer) => {
-                tracing::info!(
-                    target: "scroll::consensus",
-                    "Authorized signer updated to: {signer}"
-                );
-                self.authorized_signer.send_replace(*signer);
+                // A new watch version invalidates the network's duplicate caches.
+                if self.authorized_signer.send_if_modified(|current| {
+                    if current == signer {
+                        return false;
+                    }
+                    *current = *signer;
+                    true
+                }) {
+                    tracing::info!(
+                        target: "scroll::consensus",
+                        "Authorized signer updated to: {signer}"
+                    );
+                }
             }
         };
     }
@@ -185,6 +193,8 @@ mod tests {
         let inbound = consensus.signer_updates().unwrap();
         let original = *inbound.borrow();
         assert!(consensus.should_sequence_block(&original));
+        consensus.update_config(&ConsensusUpdate::AuthorizedSigner(original));
+        assert!(!inbound.has_changed().unwrap());
         consensus.update_config(&ConsensusUpdate::AuthorizedSigner(Address::ZERO));
         assert_eq!(*inbound.borrow(), Address::ZERO);
         assert!(!consensus.should_sequence_block(&original));

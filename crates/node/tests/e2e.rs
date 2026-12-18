@@ -299,6 +299,37 @@ async fn can_penalize_peer_for_invalid_signature() -> eyre::Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn unchanged_signer_refresh_preserves_peer_deduplication() -> eyre::Result<()> {
+    let signer = PrivateKeySigner::random();
+    let mut fixture = TestFixture::builder()
+        .sequencer()
+        .followers(1)
+        .block_time(0)
+        .allow_empty_blocks(true)
+        .with_consensus_system_contract(Some(signer.address()))
+        .with_signer(signer.clone())
+        .build()
+        .await?;
+    fixture.l1().for_node(0).sync().await?;
+    fixture.expect_event_on(0).l1_synced().await?;
+    let first = fixture.build_block().build_and_await_block().await?;
+    fixture.expect_event_on(1).chain_extended(first.header.number).await?;
+
+    // The follower processes the signer update before the next L1 notification.
+    fixture.l1().for_node(1).signer_update(signer.address()).await?;
+    fixture.l1().for_node(1).sync().await?;
+    fixture.expect_event_on(1).l1_synced().await?;
+
+    let signature = signer.sign_hash(&sig_encode_hash(&first)).await?;
+    fixture.network_on(0).announce_block(first, signature).await?;
+    // Both announcements use the same peer connection. Only the fresh block should arrive.
+    let next = fixture.build_block().build_and_await_block().await?;
+    assert_eq!(fixture.expect_event_on(1).new_block_received().await?, next);
+    fixture.check_reputation_on(1).of_node(0).await?.eventually_less_than(0).await?;
+    Ok(())
+}
+
 /// Tests that peers are penalized for sending duplicate unfinalized blocks via scroll-wire.
 #[tokio::test]
 async fn can_penalize_peer_for_duplicate_block_via_scroll_wire() -> eyre::Result<()> {

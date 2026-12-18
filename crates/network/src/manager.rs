@@ -8,6 +8,8 @@ use crate::DogeosNetworkPrimitives;
 use alloy_primitives::{Address, Signature, B256, U128};
 use dogeos_reth_primitives::DogeosBlock;
 use futures::StreamExt;
+use metrics::Counter;
+use metrics_derive::Metrics;
 use reth_chainspec::EthChainSpec;
 use reth_eth_wire_types::NewBlock as EthWireNewBlock;
 use reth_network::{
@@ -36,6 +38,24 @@ const ECDSA_SIGNATURE_LEN: usize = 65;
 
 const EVENT_CHANNEL_SIZE: usize = 5000;
 
+/// Peer announcements rejected during admission, with a fixed set of reasons.
+#[derive(Metrics)]
+#[metrics(scope = "network")]
+struct BlockRejections {
+    /// Peer block announcements rejected during admission, grouped by reason.
+    #[metric(rename = "rejected_blocks", labels = [("reason", "incorrect_signer")])]
+    incorrect_signer: Counter,
+    /// Peer block announcements rejected during admission, grouped by reason.
+    #[metric(rename = "rejected_blocks", labels = [("reason", "invalid_shape")])]
+    invalid_shape: Counter,
+    /// Peer block announcements rejected during admission, grouped by reason.
+    #[metric(rename = "rejected_blocks", labels = [("reason", "tx_root_mismatch")])]
+    tx_root_mismatch: Counter,
+    /// Peer block announcements rejected during admission, grouped by reason.
+    #[metric(rename = "rejected_blocks", labels = [("reason", "duplicate")])]
+    duplicate: Counter,
+}
+
 /// [`ScrollNetworkManager`] manages the state of the scroll p2p network.
 ///
 /// This manager drives the state of the entire network forward and includes the following
@@ -57,6 +77,7 @@ pub struct ScrollNetworkManager<N, CS> {
     eth_wire_listener: Option<ReceiverStream<EthWireBlockWithPeer>>,
     /// The scroll wire protocol manager.
     pub scroll_wire: ScrollWireManager,
+    rejections: BlockRejections,
     /// The LRU cache used to track already seen (block,signature) pair.
     pub blocks_seen: LruCache<(B256, Signature)>,
     /// Tracks block hashes received from each peer for duplicate detection.
@@ -119,6 +140,7 @@ impl<CS: EthChainSpec + Send + Sync + 'static>
                 inner_network_handle,
                 from_handle_rx: from_handle_rx.into(),
                 scroll_wire,
+                rejections: BlockRejections::default(),
                 blocks_seen,
                 peer_state,
                 eth_wire_listener: eth_wire_listener.map(Into::into),
@@ -171,6 +193,7 @@ impl<
                 inner_network_handle,
                 from_handle_rx: from_handle_rx.into(),
                 scroll_wire,
+                rejections: BlockRejections::default(),
                 blocks_seen,
                 peer_state,
                 eth_wire_listener: eth_wire_listener.map(Into::into),
@@ -320,11 +343,23 @@ impl<
             self.blocks_seen = LruCache::new(LRU_CACHE_SIZE);
         }
 
-        if self.peer_state.get(&peer_id).is_some_and(|state| state.contains(&hash)) ||
-            !valid_shape(&block) ||
-            signer.as_deref().is_some_and(|expected| !signed_by(&block, &signature, *expected)) ||
-            block.body.calculate_tx_root() != block.header.transactions_root
+        let rejection = if self.peer_state.get(&peer_id).is_some_and(|state| state.contains(&hash))
         {
+            Some(&self.rejections.duplicate)
+        } else if !valid_shape(&block) {
+            Some(&self.rejections.invalid_shape)
+        } else if signer
+            .as_deref()
+            .is_some_and(|expected| !signed_by(&block, &signature, *expected))
+        {
+            Some(&self.rejections.incorrect_signer)
+        } else if block.body.calculate_tx_root() != block.header.transactions_root {
+            Some(&self.rejections.tx_root_mismatch)
+        } else {
+            None
+        };
+        if let Some(counter) = rejection {
+            counter.increment(1);
             trace!(target: "scroll::network::manager", ?peer_id, ?hash, "Invalid or duplicate block");
             self.inner_network_handle
                 .reputation_change(peer_id, reth_network_api::ReputationChangeKind::BadBlock);
@@ -607,6 +642,37 @@ mod tests {
 
     fn change_transactions(msg: &mut NewBlockWithPeer) {
         msg.block.body.transactions.push(TxLegacy::default().into_signed(msg.signature).into());
+    }
+
+    #[tokio::test]
+    async fn counts_each_rejection_by_reason() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let signer = PrivateKeySigner::random();
+        let mut manager = manager(signer.address()).await;
+        let counts = [(); 4].map(|_| Arc::new(AtomicU64::new(0)));
+        let [incorrect_signer, invalid_shape, tx_root_mismatch, duplicate] =
+            counts.clone().map(Counter::from_arc);
+        manager.rejections =
+            BlockRejections { incorrect_signer, invalid_shape, tx_root_mismatch, duplicate };
+        let snapshot = || counts.each_ref().map(|count| count.load(Ordering::Relaxed));
+
+        let valid = signed_block(&signer);
+        let wrong = signed_block(&PrivateKeySigner::random());
+        assert!(Wire::Eth.receive(&mut manager, wrong).is_none());
+        assert_eq!(snapshot(), [1, 0, 0, 0]);
+        let mut malformed = valid.clone();
+        malformed.block.header.extra_data = vec![1].into();
+        assert!(Wire::Scroll.receive(&mut manager, malformed).is_none());
+        assert_eq!(snapshot(), [1, 1, 0, 0]);
+        let mut mismatched = valid.clone();
+        change_transactions(&mut mismatched);
+        assert!(Wire::Eth.receive(&mut manager, mismatched).is_none());
+        assert_eq!(snapshot(), [1, 1, 1, 0]);
+        assert!(Wire::Scroll.receive(&mut manager, valid.clone()).is_some());
+        assert_eq!(snapshot(), [1, 1, 1, 0]);
+        assert!(Wire::Scroll.receive(&mut manager, valid).is_none());
+        assert_eq!(snapshot(), [1, 1, 1, 1]);
     }
 
     #[tokio::test]

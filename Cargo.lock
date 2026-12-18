@@ -12026,6 +12026,8 @@ dependencies = [
  "dogeos-protocol-types",
  "dogeos-reth-primitives",
  "futures",
+ "metrics",
+ "metrics-derive",
  "parking_lot 0.12.5",
  "reth-chainspec",
  "reth-eth-wire-types",
